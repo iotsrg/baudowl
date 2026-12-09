@@ -29,16 +29,6 @@ pub fn default_prompts() -> Vec<String> {
     .collect()
 }
 
-fn shell_prompts() -> Vec<String> {
-    [
-        "/ #", "~ #", "# ", "root@", "busybox", "please press enter to activate",
-        "/bin/sh:", "can't access tty",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
-}
-
 pub const SHELL_PRESETS: &[(&str, &str, &str)] = &[
     ("sh", "init=/bin/sh", "replace init with /bin/sh (most common, no auth; covers BusyBox /bin/sh)"),
     ("bash", "init=/bin/bash", "replace init with /bin/bash if present (no auth)"),
@@ -211,6 +201,30 @@ pub fn run(
     let mut s = Session::open(port, baud, running.clone())?;
     s.echo = true;
 
+    // Phase 0: the console may already be an open shell (autologin consoles are
+    // common on embedded Linux). Try the cheap path before power-cycling to hunt
+    // for a bootloader prompt that may be locked or absent.
+    s.send_line("")?;
+    if s.expect(&crate::recon::shell_prompts(), Duration::from_secs(2)).is_some() {
+        println!("{} console prompt seen; verifying real execution...", "[0]".bold().yellow());
+        if s.verify_shell(Duration::from_secs(3)) {
+            ui::win(
+                "SHELL ALREADY OPEN",
+                &format!("{} @ {} baud (no bootloader needed)", port, baud),
+            );
+            if opts.dry_run {
+                println!("{} would drop to interactive shell (dry-run: not entering).", "[0]".cyan());
+                return Ok(());
+            }
+            if running.load(Ordering::SeqCst) {
+                s.send_line("")?;
+                s.interactive()?;
+            }
+            return Ok(());
+        }
+    }
+    println!("{} no open shell; proceeding to bootloader method.", "[0]".dimmed());
+
     let mut prompts = default_prompts();
     prompts.extend(opts.extra_prompts.iter().cloned());
 
@@ -302,7 +316,9 @@ pub fn run(
 
     // Phase F: wait for the shell, then hand over.
     println!("{} Waiting for shell prompt...", "[F]".bold().yellow());
-    let reached = s.expect(&shell_prompts(), Duration::from_secs(60)).is_some();
+    let reached = s
+        .expect(&crate::recon::shell_prompts(), Duration::from_secs(60))
+        .is_some();
     if reached {
         ui::win("ROOT SHELL OBTAINED", &format!("{} @ {} baud", port, baud));
         ui::step("F", "Interactive bridge (Ctrl-C exits). Verify: id; cat /proc/version");

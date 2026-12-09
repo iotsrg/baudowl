@@ -33,6 +33,83 @@ pub fn default_creds() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// Canonical interactive-shell prompt patterns, shared by shell_probe,
+/// cred_brute and autoroot (single source of truth). Loose on purpose: a prompt
+/// match is only the cheap first signal. Real execution is confirmed separately
+/// with Session::verify_shell, so a prompt-shaped string in log noise cannot by
+/// itself declare success.
+pub fn shell_prompts() -> Vec<String> {
+    [
+        "/ #", "~ #", "~#", "/ $", "~ $", "# ", "$ ",
+        "root@", "busybox", "/bin/sh:", "sh-", "ash:",
+        "can't access tty", "please press enter to activate",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Probe for an already-open interactive shell on the console (the autologin
+/// case) without touching the bootloader. Nudges the line, looks for a prompt,
+/// then VERIFIES real command execution before declaring success. On success,
+/// optionally hands over to an interactive bridge.
+pub fn shell_probe(
+    port: &str,
+    baud: u32,
+    interactive_after: bool,
+    running: Arc<AtomicBool>,
+) -> Result<bool, Box<dyn Error>> {
+    println!(
+        "\n{}",
+        "=== SHELL PROBE (console, no bootloader) ===".bold().magenta()
+    );
+    let mut s = Session::open(port, baud, running.clone())?;
+    s.echo = true;
+    let prompts = shell_prompts();
+
+    // Phase 1: nudge for a prompt. Enter, then Ctrl-C (break into app consoles),
+    // then two more newlines. A prompt match only drives the nudges; it is not
+    // proof on its own.
+    let nudges: &[&[u8]] = &[b"\r\n", b"\x03", b"\r\n\r\n"];
+    let mut saw_prompt = false;
+    for n in nudges {
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
+        s.send(n)?;
+        if s.expect(&prompts, Duration::from_millis(1200)).is_some() {
+            saw_prompt = true;
+            break;
+        }
+    }
+    if saw_prompt {
+        ui::detail("prompt seen; verifying real command execution...");
+    } else {
+        ui::detail("no prompt matched; verifying execution anyway...");
+    }
+
+    // Phase 2: the real test. Only arithmetic that comes back evaluated proves a
+    // shell; this rejects dumb-TTY echo and log noise that merely contains '#'.
+    if s.verify_shell(Duration::from_secs(3)) {
+        ui::win(
+            "SHELL CONFIRMED",
+            &format!("{} @ {} baud (command execution verified)", port, baud),
+        );
+        if interactive_after && running.load(Ordering::SeqCst) {
+            ui::step(
+                "*",
+                "Interactive bridge (type to send, Ctrl-C exits). Try: id; uname -a",
+            );
+            s.send_line("")?;
+            s.interactive()?;
+        }
+        Ok(true)
+    } else {
+        ui::warn("no shell confirmed (input echoed but not executed, or console silent/locked)");
+        Ok(false)
+    }
+}
+
 pub fn cred_brute(
     port: &str,
     baud: u32,
@@ -59,14 +136,14 @@ pub fn cred_brute(
         s.expect(&pass_pats, Duration::from_secs(3));
         s.send_line(p)?;
         let out = s.collect(Duration::from_secs(3)).to_ascii_lowercase();
-        let got_shell = ["# ", "$ ", "/ #", "~ #", "root@", "busybox"]
-            .iter()
-            .any(|m| out.contains(m));
         let rejected = out.contains("incorrect")
             || out.contains("login incorrect")
             || out.contains("failed")
             || out.contains("login:");
-        if got_shell && !rejected {
+        // Confirm with real command execution rather than trusting a prompt-shaped
+        // substring, which boot/log noise can contain. verify_shell sends an
+        // arithmetic echo and requires the evaluated result back.
+        if !rejected && s.verify_shell(Duration::from_secs(3)) {
             ui::win(
                 "VALID CREDENTIALS",
                 &format!("{}:{}", u, if p.is_empty() { "<empty>" } else { p }),
@@ -220,5 +297,14 @@ mod tests {
     #[test]
     fn default_creds_nonempty() {
         assert!(default_creds().len() >= 10);
+    }
+
+    #[test]
+    fn shell_prompts_cover_common_forms() {
+        let p = shell_prompts();
+        assert!(!p.is_empty());
+        // must include the spaceless busybox form seen on real devices
+        assert!(p.iter().any(|s| s == "~#"));
+        assert!(p.iter().any(|s| s == "root@"));
     }
 }

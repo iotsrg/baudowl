@@ -225,7 +225,7 @@ fn readability_score(data: &[u8]) -> u32 {
 
 const BANNER: &str = r#"
     )___(
-    (o o)   BAUDOWL v1.7.0
+    (o o)   BAUDOWL v1.7.1
    /  V  \  -------------------
   /(     )\  The Serial Port Detective
     ^^ ^^   Sniffs out baudrates in seconds!
@@ -290,6 +290,11 @@ struct Args {
 
     #[arg(long)]
     autoroot: bool,
+
+    /// Detect an already-open console shell (autologin), verify real execution,
+    /// then hand over - no bootloader, no reboot.
+    #[arg(long)]
+    shell_probe: bool,
 
     #[arg(long, default_value = "init=/bin/sh")]
     shell_arg: String,
@@ -788,14 +793,36 @@ impl BaudOwl {
     }
 
     fn get_active_baudrates(&self) -> Vec<u32> {
-        // Prioritize common baud rates first (most likely to hit)
+        // Common rates first (most likely to hit, tested first), then the full
+        // standard and fractional-divisor table. The fractional rates (e.g.
+        // 10417, 115384, 230769, 923076) are the actual rates many MCUs emit
+        // when the UART clock divisor cannot land on the nominal value exactly,
+        // so a thorough scan includes them alongside the textbook rates.
         let mut common_rates = vec![
+            // most common embedded rates (priority)
             115200, 9600, 57600, 38400, 19200, 230400, 460800, 921600,
-            1200, 2400, 4800, 14400, 28800, 76800, 128000, 256000,
+            // standard low and mid rates, incl. classic async/teletype (termios)
+            50, 75, 110, 134, 150, 200, 300, 600, 800, 1200, 1600, 1800,
+            2400, 3200, 4800, 6400, 12800, 14400, 25600, 28800,
+            76800, 128000, 256000,
+            // clean clock-division / power-of-two and standard high rates
+            15625, 31250, 153600, 156250, 250000, 307200, 312500,
+            500000, 576000, 614400,
+            // ESP8266 ROM-bootloader log rate (26 MHz / 347)
+            74880,
+            // fractional-divisor / off-nominal rates seen on real hardware
+            2604, 5208, 9606, 10417, 14406, 19211, 26042, 38422, 52083,
+            57692, 78600, 104167, 115384, 230769, 461538, 923076,
         ];
         
         if self.args.highspeed {
-            common_rates.extend([1_000_000, 1_500_000, 2_000_000, 3_000_000, 4_000_000]);
+            // termios high-speed + FTDI crystal (1_843_200, 3_686_400) +
+            // Bluetooth-module UART rates (1_382_400, 2_764_800)
+            common_rates.extend([
+                1_000_000, 1_152_000, 1_382_400, 1_500_000, 1_843_200,
+                2_000_000, 2_500_000, 2_764_800, 3_000_000, 3_500_000,
+                3_686_400, 4_000_000,
+            ]);
         }
 
         if self.args.turbo {
@@ -1831,13 +1858,7 @@ impl BaudOwl {
         }
 
         if let Some(ref trigger_hex) = self.args.trigger_capture {
-            let trigger_bytes: Vec<u8> = (0..trigger_hex.len())
-                .step_by(2)
-                .filter_map(|i| {
-                    let end = (i + 2).min(trigger_hex.len());
-                    u8::from_str_radix(&trigger_hex[i..end], 16).ok()
-                })
-                .collect();
+            let trigger_bytes: Vec<u8> = hex_to_bytes_lenient(trigger_hex);
             if trigger_bytes.is_empty() {
                 ui::fail("--trigger-capture: invalid hex string");
             } else if let Err(e) = debug::trigger_capture(
@@ -1967,6 +1988,19 @@ impl BaudOwl {
         }
 
         // Autoroot path: break into U-Boot and enable a shell.
+        if self.args.shell_probe {
+            match recon::shell_probe(
+                &self.args.port,
+                baud,
+                !self.args.quiet,
+                self.running.clone(),
+            ) {
+                Ok(_) => {}
+                Err(e) => ui::fail(&format!("SHELL PROBE: {}", e)),
+            }
+            return Ok(());
+        }
+
         if self.args.autoroot {
             let interrupt_key = match autoroot::parse_interrupt_key(&self.args.interrupt_key) {
                 Ok(k) => k,
@@ -2033,6 +2067,26 @@ impl BaudOwl {
     }
 }
 
+/// Parse a lenient hex string to bytes. Operates on bytes, not str slices, so
+/// multibyte UTF-8 input cannot cause a mid-codepoint slice panic (the bug class
+/// already guarded against in script.rs and autoroot.rs). Non-hex characters are
+/// skipped; a trailing odd nibble is dropped.
+fn hex_to_bytes_lenient(s: &str) -> Vec<u8> {
+    let cleaned: Vec<u8> = s.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
+    cleaned
+        .chunks(2)
+        .filter_map(|pair| {
+            if pair.len() != 2 {
+                return None;
+            }
+            match ((pair[0] as char).to_digit(16), (pair[1] as char).to_digit(16)) {
+                (Some(hi), Some(lo)) => Some(((hi << 4) | lo) as u8),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     if args.no_color || ui::no_color_env() {
@@ -2051,6 +2105,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_lenient_parses_and_survives_multibyte() {
+        assert_eq!(hex_to_bytes_lenient("DEADBEEF"), vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(hex_to_bytes_lenient("de ad"), vec![0xDE, 0xAD]);
+        // Regression: a byte-indexed str slice panicked here on multibyte input.
+        // These must return a value, never panic.
+        assert_eq!(hex_to_bytes_lenient("a\u{e9}"), Vec::<u8>::new());
+        assert_eq!(hex_to_bytes_lenient("\u{1F4A9}"), Vec::<u8>::new());
+        assert_eq!(hex_to_bytes_lenient("de\u{20ac}ad"), vec![0xDE, 0xAD]);
+    }
 
     #[test]
     fn system_path_is_under_etc_minicom() {

@@ -173,6 +173,31 @@ impl Session {
         window
     }
 
+    /// Build a shell-execution probe. Returns (command, expected_marker).
+    /// A real shell evaluates the arithmetic and echoes the product wrapped in a
+    /// distinctive marker; a dumb TTY or a bootloader echoes the literal command,
+    /// which never contains the product. So seeing the marker is proof of real
+    /// command execution, not mere terminal echo. Pure and deterministic.
+    pub fn exec_probe() -> (String, String) {
+        let (a, b) = (821u32, 13u32);
+        let cmd = format!("echo BWL$(({}*{}))LWB", a, b);
+        let marker = format!("BWL{}LWB", a * b);
+        (cmd, marker)
+    }
+
+    /// Confirm the far end is a real command interpreter (not a line that only
+    /// echoes bytes back). Sends the exec probe and returns true only if the
+    /// evaluated result returns within `timeout`. This is the gate that rejects
+    /// a prompt-shaped string in log noise from being mistaken for a shell.
+    pub fn verify_shell(&mut self, timeout: Duration) -> bool {
+        let (cmd, marker) = Self::exec_probe();
+        let _ = self.port.clear(serialport::ClearBuffer::Input);
+        if self.send_line(&cmd).is_err() {
+            return false;
+        }
+        self.expect(&[marker], timeout).is_some()
+    }
+
     pub fn monitor(&mut self, raw: bool) -> io::Result<()> {
         let mut buf = [0u8; 512];
         let mut out = io::stdout();
@@ -246,5 +271,21 @@ impl Session {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_probe_is_execution_proof() {
+        let (cmd, marker) = Session::exec_probe();
+        // The product must NOT appear in the command itself - only a shell that
+        // evaluates the arithmetic produces it. Otherwise a plain echo (or a
+        // bootloader echoing input) would false-positive as a shell.
+        assert!(!cmd.contains(&marker));
+        assert_eq!(marker, "BWL10673LWB");
+        assert!(cmd.contains("821") && cmd.contains("13"));
     }
 }
